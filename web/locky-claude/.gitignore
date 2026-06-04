@@ -1,7 +1,0 @@
-.env
-mosquitto/passwd
-certs/
-__pycache__/
-*.pyc
-.venv*/
-venv-test/

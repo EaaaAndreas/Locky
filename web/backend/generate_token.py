@@ -4,11 +4,13 @@ import datetime
 from os import getenv
 
 
-def generate_jwt_token(email=None, locker_nr=None):
+def generate_jwt_token(email=None, locker_nr=None, expires_delta=None):
+    if expires_delta is None:
+        expires_delta = datetime.timedelta(hours=8)
     token = jwt.encode({
         "email": email,
         "locker_nr": locker_nr,
-        "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8),
+        "exp": datetime.datetime.now(datetime.timezone.utc) + expires_delta,
     }, getenv("JWT_SECRET_KEY"), algorithm="HS256")
     return encryption._encrypt_data(plaintext=token)
 

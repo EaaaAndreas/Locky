@@ -135,7 +135,7 @@ def aaben_skab():
         return ("Forbidden", 403)
 
     mqtt_publish.single(
-        topic=f"locker/locker_nr{skab_id}/open",
+        topic=f"locker/locker_nr{skab_id}/status",
         payload="open",
         hostname=getenv("MQTT_HOST", "mosquitto"),
         port=int(getenv("MQTT_PORT", 8883)),
@@ -154,7 +154,7 @@ def aaben_skab():
 def laas_skab():
     skab_id = request.form.get("skab_id")
     mqtt_publish.single(
-        topic=f"locker/locker_nr{skab_id}/open",
+        topic=f"locker/locker_nr{skab_id}/status",
         payload="lock",
         hostname=getenv("MQTT_HOST", "mosquitto"),
         port=int(getenv("MQTT_PORT", 8883)),

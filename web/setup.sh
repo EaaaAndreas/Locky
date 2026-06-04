@@ -43,7 +43,10 @@ echo "Genererer TLS-certifikater..."
 
 openssl genrsa -out certs/ca.key 4096 2>/dev/null
 openssl req -new -x509 -days 1825 -key certs/ca.key -out certs/ca.crt \
-    -subj "/C=DK/O=Locky/CN=Locky CA"
+    -subj "/C=DK/O=Locky/CN=Locky CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash"
 
 openssl genrsa -out certs/server.key 2048 2>/dev/null
 openssl req -new -key certs/server.key -out certs/server.csr \
@@ -52,7 +55,7 @@ openssl x509 -req -days 365 \
     -in certs/server.csr \
     -CA certs/ca.crt -CAkey certs/ca.key -CAcreateserial \
     -out certs/server.crt \
-    -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:%s" "$LOCAL_IP")
+    -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:%s\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer" "$LOCAL_IP")
 
 rm -f certs/server.csr certs/ca.srl
 chmod 644 certs/server.key certs/server.crt certs/ca.crt
@@ -60,9 +63,10 @@ echo "Certifikater OK  (SAN: localhost · 127.0.0.1 · $LOCAL_IP)"
 
 # ── Mosquitto passwd ───────────────────────────────────────────────────────
 # Touch sikrer filen eksisterer så mosquitto kan starte.
-# Ejerskab og indhold rettes inde fra containeren bagefter.
-touch mosquitto/passwd
-chmod 644 mosquitto/passwd mosquitto/acl
+# Springer over hvis filen allerede eksisterer — den ejes af uid 1883 fra
+# forrige kørsel og kan ikke touches af host-brugeren.
+[ -f mosquitto/passwd ] || touch mosquitto/passwd
+chmod 644 mosquitto/acl
 
 # ── Byg og start stack ─────────────────────────────────────────────────────
 echo "Starter Docker Compose stack..."
@@ -85,8 +89,12 @@ done
 # Slet filen inde fra containeren som root — undgår to problemer:
 #   1) mosquitto_passwd -c afviser at overskrive eksisterende fil (mosquitto 2.x)
 #   2) filen kan være ejet af uid 1883 fra forrige kørsel, som host-bruger ikke kan slette
-SERVER_PASS=${MQTT_SERVER_PASS:-server123}
-CONTROLLER_PASS=${MQTT_CONTROLLER_PASS:-controller123}
+SERVER_PASS=$(grep "^MQTT_SERVER_PASS=" .env | cut -d'=' -f2-)
+CONTROLLER_PASS=$(grep "^MQTT_CONTROLLER_PASS=" .env | cut -d'=' -f2-)
+if [ -z "$SERVER_PASS" ] || [ -z "$CONTROLLER_PASS" ]; then
+    echo "Fejl: MQTT_SERVER_PASS eller MQTT_CONTROLLER_PASS mangler i .env"
+    exit 1
+fi
 
 docker compose exec -u root mosquitto rm -f /mosquitto/config/passwd
 docker compose exec -u root mosquitto \

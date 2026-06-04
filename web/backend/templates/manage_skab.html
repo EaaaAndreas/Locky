@@ -105,8 +105,6 @@
 </div>
 
 <script>
-  let autoLockTimer = null;
-
   function setUnlocked() {
     document.getElementById('locker-door').classList.add('unlocked');
     document.getElementById('status-dot').classList.add('unlocked');
@@ -131,8 +129,6 @@
     }).then(response => {
       if (response.ok || response.redirected) {
         setUnlocked();
-        clearTimeout(autoLockTimer);
-        autoLockTimer = setTimeout(() => lockLocker(skabId), 30000);
       } else {
         alert("Kunne ikke åbne skabet — adgangstilladelse mangler eller er udløbet.");
       }
@@ -146,7 +142,6 @@
       body: "skab_id=" + skabId
     });
     setLocked();
-    clearTimeout(autoLockTimer);
   }
 </script>
 {% endblock %}
