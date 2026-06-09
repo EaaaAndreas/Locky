@@ -1,130 +1,191 @@
+import machine
+import sys
+
+LED_PIN = 10
+PWM_PIN = 0
+BATTERY_PIN = 2 # ADC_PIN
+BATTERY_R_1 = 1000
+BATTERY_R_2 = 9000
+
 import time
 
 import bluetooth as bt
 import struct
-import machine
-from machine import Pin, Timer
+from machine import Pin, Timer, PWM, deepsleep, ADC, soft_reset
 from neopixel import NeoPixel
-from base import log
 from base import ble_constants as bc
 from micropython import schedule
 
-if machine.reset_cause() == machine.DEEPSLEEP_RESET:
-    log.write("Woke from deep sleep")
-log.write("Running main")
 
-DEVICE_ID = 101
+led = NeoPixel(Pin(LED_PIN, Pin.OUT), 1)
+
+debug_pin = Pin(0, Pin.IN, Pin.PULL_UP)
+if debug_pin.value() == 0:
+    print("Debug pin enabled")
+    led.fill((50,50,50))
+    led.write()
+    raise KeyboardInterrupt
+
+print("="*100)
+print("Running main")
+
+with open("/device_name", "rb") as f:
+    DEVICE_NAME = f.read()
+
 _SERVICE_UUID = bt.UUID("12345678-1234-5678-1234-56789abcdef0")
 _COMMAND_UUID = bt.UUID("12345678-1234-5678-1234-56789abcdef1")
 _STATE_UUID = bt.UUID("12345678-1234-5678-1234-56789abcdef2")
 _BATTERY_UUID = bt.UUID("12345678-1234-5678-1234-56789abcdef3")
 
-# ======================================== Methods ========================================
-board_led = NeoPixel(Pin(10), 1)
-
-def led_on(rgb=(255,255,255)):
-    log.write(f"LED ON: {rgb}" if any(rgb) else "LED OFF")
-    board_led.fill(rgb)
-    board_led.write()
-
-def led_off():
-    led_on((0,0,0))
-
 # ======================================== BLE Init ========================================
 
-
-log.write("Initializing BLE")
+print("Initializing BLE")
 
 ble = bt.BLE()
-ble.active(False)
-time.sleep_ms(500)
-ble.active(True)
+print("BLE_STATE:", ble.active())
+time.sleep_ms(50)
+if not ble.active():
+    ble.active(True)
 
 service = (
     _SERVICE_UUID,
     (
         (_COMMAND_UUID, bt.FLAG_WRITE | bt.FLAG_NOTIFY),
         (_STATE_UUID, bt.FLAG_READ),
-        (_BATTERY_UUID, bt.FLAG_NOTIFY)
+        (_BATTERY_UUID, bt.FLAG_READ)
     ),
 )
 
 ((command_handle, state_handle, battery_handle),) = ble.gatts_register_services((service,))
 
-log.write(
+print(
     "BLE Services Registered",
     "Service UUID:  %s" % _SERVICE_UUID,
     "Command UUID:  %s:%s" % (_COMMAND_UUID, command_handle),
     "State UUID:    %s:%s" % (_STATE_UUID, state_handle),
-    "Battery UUID:  %s:%s" % (_BATTERY_UUID, battery_handle)
+    "Battery UUID:  %s:%s" % (_BATTERY_UUID, battery_handle),
+    sep="\n\t"
 )
 
-state = b"\xff\xff\xff"
+# ==================== Motor ====================
 
-def connection_timeout(t):
-    log.write("CONNECTION TIMEOUT")
-    if ble.active():
-        ble.active(False)
-    machine.deepsleep(2000)
+pwm = PWM(PWM_PIN)
 
+state:bytes = b'0'
+
+def set_state(new_state:bytes, save=True):
+    global state
+    print("Setting state: ", new_state)
+    if state is not b'':
+        if new_state == b'1':
+            print("New state green!")
+            pwm.init(freq=50, duty_u16=4000)
+            pwm.duty_u16(0)
+            led[0] = (0,100,0)
+            led.write()
+        elif new_state == b'0':
+            print("New state red!")
+            pwm.init(freq=50, duty_u16=0)
+            led[0] = (100,0,0)
+            led.write()
+        if save:
+            state = new_state
+            print("Saving state:", state)
+            with open("/state", "wb") as f:
+                f.write(state)
+            with open("/state", "rb") as f:
+                print("State verify:", f.read())
+        ble.gatts_write(state_handle, struct.pack("B", int(state)))
+
+print("Reading state")
+try:
+    with open("/state", "rb") as f:
+        state = f.read()
+    state = state if state in (b'0', b'1') else b'0'
+    set_state(state, False)
+except OSError:
+    print("State file not found. Making new")
+    set_state(b'0')
+
+# ==================== Battery ====================
+def read_battery():
+    adc = ADC(BATTERY_PIN)
+    val = adc.read_uv() * BATTERY_R_1 / (BATTERY_R_1 + BATTERY_R_2)
+    return struct.pack("<h", int(val))
+
+# ==================== Timeout ====================
 
 timer = Timer(1)
-timer.init(period=30_000, mode=Timer.ONE_SHOT, callback=connection_timeout)
+
+def go_sleep():
+    if ble.active():
+        ble.gap_advertise(0)
+    time.sleep_ms(50)
+    pwm.deinit()
+    print("Stopping timer")
+    timer.deinit()
+    print("Deactivating LED")
+    #led.fill((20,0,20))
+    #led.write()
+    #print("Setting wake timer")
+    #timer.init(period=500, mode=Timer.ONE_SHOT, callback=lambda _: machine.reset())
+    print("Sleeping")
+    deepsleep(2000)
 
 
+def connection_timeout(t):
+    print("CONNECTION TIMEOUT")
+    go_sleep()
 
-def change_state(new_state:bytes):
-    global state
-    log.write("STATE CHANGE - Got state: %s" % new_state)
-    if new_state == state:
-        log.write("STATE CHANGE - Same state")
-        return
-    r,g,b = new_state
-    rgb = (r, g, b)
-    if all((0 <= c <=255 for c in rgb)):
-        log.write("STATE CHANGE - Changing LED color: '(%d, %d, %d)'" % rgb)
-        led_on(rgb)
-    else:
-        log.write(f"STATE CHANGE - Invalid state: {new_state}")
-        return
-    state = new_state
+timer.init(period=20000, mode=Timer.ONE_SHOT, callback=connection_timeout)
 
+# ==================== BLE IRQ ====================
 
 def bt_irq(event, data):
-    global state
-    log.write(f"BT IRQ - {bc.get_name("IRQ", event)}")
+    print(f"BT IRQ - {bc.get_name("IRQ", event)}")
 
     if event == bc.IRQ_CENTRAL_CONNECT:
-        log.write("BLE IRQ - Connected")
-
+        print("BLE IRQ - Connected")
+        timer.deinit()
+        timer.init(period=120_000, mode=Timer.ONE_SHOT, callback=connection_timeout)
+        schedule(lambda _: ble.gatts_write(battery_handle, read_battery()), ())
+        ble.gap_advertise(0)
     elif event == bc.IRQ_CENTRAL_DISCONNECT:
-        log.write("BLE IRQ - Disconnected")
+        print("BLE IRQ - Disconnected")
+        go_sleep()
 
     elif event == bc.IRQ_GATTS_READ_REQUEST:
         conn_handle, attr_handle = data
-        log.write(f"BLE IRQ - read request")
+        print(f"BLE IRQ - read request")
         if attr_handle == state_handle:
-            ble.gatts_write(state_handle, state)
+            print("BLE IRQ - Read state")
+            #ble.gatts_write(state_handle, state)
+            #return 0
+        elif attr_handle == battery_handle:
+            print("BLE IRQ - Read battery")
+            #ble.gatts_write(battery_handle, b'42')
+            #return 0
         else:
-            return 1
-
+            pass
+            #return 1
 
     elif event == bc.IRQ_GATTS_WRITE:
         conn_handle, attr_handle = data
-        log.write(f"BLE IRQ - GATTS write", *data)
+        print("BLE IRQ - GATTS write", *data, sep="\n\t")
         if attr_handle == command_handle:
-            value = ble.gatts_read(command_handle).strip()
-            log.write(f"BLE IRQ - CMD: '{value}'")
+            value = struct.unpack("B", ble.gatts_read(command_handle))[0]
+            value = b'1' if value == 1 else b'0'
+            print(f"BLE IRQ - CMD: '{value}'")
             try:
-                schedule(change_state, value)
+                schedule(set_state, value)
             except RuntimeError:
-                log.write(f"BLE IRQ - Scheduler full. Dropping command")
-
+                print(f"BLE IRQ - Scheduler full. Dropping command")
+    else:
+        print("UNCAUGHT BLE IRQ:", bc.get_name("BLE IRQ", event), sep="\n\t")
+    #return None
 ble.irq(bt_irq)
 
 def advertising_payload():
-    name = "LOCK_%d" % DEVICE_ID
-
     payload = bytearray()
 
     # Flags
@@ -132,7 +193,7 @@ def advertising_payload():
     payload += b"\x06"
 
     # Complete name
-    name_bytes = name.encode()
+    name_bytes = DEVICE_NAME
     payload += struct.pack("BB", len(name_bytes) + 1, 0x09)
     payload += name_bytes
 
@@ -140,14 +201,14 @@ def advertising_payload():
 
 def start_advertising(interval_us=100_000):
     payload = advertising_payload()
-    log.write(f"BLE Advertising: '{payload}'")
+    print(f"BLE Advertising: '{payload}'")
 
     ble.gap_advertise(
         interval_us,
-        payload
+        payload,
+        connectable=True
     )
-
-
-led_on((255,255,255))
-
-start_advertising()
+try:
+    start_advertising()
+except:
+    timer.deinit()
